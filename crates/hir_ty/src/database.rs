@@ -6,8 +6,8 @@ use std::fmt;
 use hir_def::{
     HirFileId, InFile,
     database::{
-        DefDatabase, DefinitionWithBodyId, FunctionId, Lookup as _, ModuleDefinitionId, StructId,
-        TypeAliasId,
+        DefDatabase, DefinitionWithBodyId, FunctionId, GlobalConstantId, Lookup as _,
+        ModuleDefinitionId, StructId, TypeAliasId,
     },
     resolver::Resolver,
     signature::{FieldId, LocalFieldId},
@@ -22,6 +22,7 @@ use crate::{
     infer::{
         InferenceDiagnostic, InferenceDiagnosticKind, InferenceResult, TypeLoweringContext,
         TypeLoweringError,
+        eval::EvalResult,
     },
     ty::{Type, TypeKind},
 };
@@ -41,6 +42,13 @@ pub trait HirDatabase: DefDatabase + fmt::Debug {
         &self,
         key: ModuleDefinitionId,
     ) -> Option<Arc<InferenceResult>>;
+
+    #[salsa::invoke(crate::infer::eval::eval_query)]
+    #[salsa::cycle(crate::infer::eval::eval_cycle_result)]
+    fn eval(
+        &self,
+        key: GlobalConstantId,
+    ) -> Arc<EvalResult>;
 
     fn field_types(
         &self,

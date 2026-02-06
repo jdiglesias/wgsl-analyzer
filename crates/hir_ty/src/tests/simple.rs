@@ -100,12 +100,48 @@ fn const_u32_as_array_size() {
     check_infer(
         "
         const maxLayers = 12u;
+        const doubleLayers = maxLayers * 2u;
+        const offset = maxLayers + 4u;
         var layers: array<f32, maxLayers>;
+        var doubled: array<f32, doubleLayers>;
+        var shifted: array<f32, offset>;
         ",
         expect![[r#"
             15..24 'maxLayers': u32
             27..30 '12u': u32
-            44..50 'layers': ref<[error]>
+            46..58 'doubleLayers': u32
+            61..70 'maxLayers': u32
+            61..75 'maxLayers * 2u': u32
+            73..75 '2u': u32
+            91..97 'offset': u32
+            100..109 'maxLayers': u32
+            100..114 'maxLayers + 4u': u32
+            112..114 '4u': u32
+            128..134 'layers': ref<array<f32, 12>>
+            171..178 'doubled': ref<array<f32, 24>>
+            218..225 'shifted': ref<array<f32, 16>>
+        "#]],
+    );
+}
+
+#[test]
+fn const_float_rejected_as_array_size() {
+    check_infer(
+        "
+        const A: f32 = 10.0f;
+        const B = 10.0;
+        var arr_a: array<f32, A>;
+        var arr_b: array<f32, B>;
+        ",
+        expect![[r#"
+            15..16 'A': f32
+            24..29 '10.0f': f32
+            45..46 'B': float
+            49..53 '10.0': float
+            67..72 'arr_a': ref<[error]>
+            InferenceDiagnostic { source: Signature, kind: InvalidType { error: TypeLoweringError { container: Expression(Idx::<Expression>(1)), kind: UnexpectedTemplateArgument("a `u32` or a `i32` greater than `0`") } } }
+            InferenceDiagnostic { source: Signature, kind: InvalidType { error: TypeLoweringError { container: Expression(Idx::<Expression>(1)), kind: UnexpectedTemplateArgument("a `u32` or a `i32` greater than `0`") } } }
+            101..106 'arr_b': ref<[error]>
             InferenceDiagnostic { source: Signature, kind: InvalidType { error: TypeLoweringError { container: Expression(Idx::<Expression>(1)), kind: UnexpectedTemplateArgument("a `u32` or a `i32` greater than `0`") } } }
             InferenceDiagnostic { source: Signature, kind: InvalidType { error: TypeLoweringError { container: Expression(Idx::<Expression>(1)), kind: UnexpectedTemplateArgument("a `u32` or a `i32` greater than `0`") } } }
         "#]],

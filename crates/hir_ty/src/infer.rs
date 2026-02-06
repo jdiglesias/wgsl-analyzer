@@ -1,5 +1,5 @@
 mod builtin;
-mod eval;
+pub(crate) mod eval;
 mod unify;
 
 use std::{fmt, ops::Index};

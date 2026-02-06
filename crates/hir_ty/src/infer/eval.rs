@@ -1,17 +1,95 @@
 use std::collections::VecDeque;
 
-use hir_def::expression::{BinaryOperation, Expression, ExpressionId, UnaryOperator};
+use hir_def::{
+    database::{DefinitionWithBodyId, GlobalConstantId, Lookup as _},
+    expression::{
+        ArithmeticOperation, BinaryOperation, ComparisonOperation, Expression, ExpressionId,
+        LogicOperation, UnaryOperator,
+    },
+    resolver::Resolver,
+};
+use triomphe::Arc;
 use wgsl_types::{
     inst::{Instance, LiteralInstance},
     syntax::Enumerant,
 };
 
 use crate::{
+    database::HirDatabase,
     infer::{
         Lowered, TypeContainer, TypeLoweringContext, TypeLoweringError, TypeLoweringErrorKind,
     },
     ty::{Type, TypeKind},
 };
+
+/// Result of evaluating a global constant's initializer expression.
+/// `None` represents an evaluation failure (e.g. unsupported expression, missing initializer).
+///
+/// Stores `LiteralInstance` rather than `Instance` because `Instance` contains
+/// `Rc` (via `RefInstance`) and is not `Send + Sync`, which salsa requires.
+/// Custom `PartialEq` uses `total_cmp` for float variants so `Eq` is sound.
+#[derive(Clone, Debug)]
+pub struct EvalResult(pub Option<LiteralInstance>);
+
+impl PartialEq for EvalResult {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => literal_total_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for EvalResult {}
+
+fn literal_total_eq(a: &LiteralInstance, b: &LiteralInstance) -> bool {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (LiteralInstance::Bool(a), LiteralInstance::Bool(b)) => a == b,
+        (LiteralInstance::AbstractInt(a), LiteralInstance::AbstractInt(b)) => a == b,
+        (LiteralInstance::I32(a), LiteralInstance::I32(b)) => a == b,
+        (LiteralInstance::U32(a), LiteralInstance::U32(b)) => a == b,
+        (LiteralInstance::F32(a), LiteralInstance::F32(b)) => a.total_cmp(b) == Ordering::Equal,
+        (LiteralInstance::F16(a), LiteralInstance::F16(b)) => a.total_cmp(b) == Ordering::Equal,
+        (LiteralInstance::AbstractFloat(a), LiteralInstance::AbstractFloat(b)) => {
+            a.total_cmp(b) == Ordering::Equal
+        },
+        _ => false,
+    }
+}
+
+/// Salsa query: evaluate a global constant's initializer to a concrete value.
+pub fn eval_query(
+    database: &dyn HirDatabase,
+    id: GlobalConstantId,
+) -> Arc<EvalResult> {
+    let body = database.body(DefinitionWithBodyId::GlobalConstant(id));
+    let root_expr = match body.root.as_ref().and_then(|r| r.as_ref().right()) {
+        Some(expr) => *expr,
+        None => return Arc::new(EvalResult(None)),
+    };
+
+    let file_id = id.lookup(database).file_id;
+    let module_info = database.item_tree(file_id);
+    let resolver = Resolver::default().push_module_scope(file_id, module_info);
+
+    let mut ctx = TypeLoweringContext::new(database, &resolver, &body.store);
+    let literal = ctx.eval_expression(root_expr).and_then(|instance| match instance {
+        Instance::Literal(lit) => Some(lit),
+        _ => None,
+    });
+    Arc::new(EvalResult(literal))
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "must match salsa")]
+pub fn eval_cycle_result(
+    _database: &dyn HirDatabase,
+    _cycle: &[String],
+    _id: &GlobalConstantId,
+) -> Arc<EvalResult> {
+    Arc::new(EvalResult(None))
+}
 
 impl TypeLoweringContext<'_> {
     /// Used for template checking.
@@ -35,14 +113,24 @@ impl TypeLoweringContext<'_> {
                 expression,
                 operator,
             } => self.eval_unary_op(*expression, *operator)?,
+            Expression::IdentExpression(ident_expression) => {
+                let resolved = self.lower(
+                    TypeContainer::Expression(expression),
+                    &ident_expression.path,
+                    &ident_expression.template_parameters,
+                );
+                if let Lowered::GlobalConstant(id) = resolved {
+                    return self.database.eval(id).0.map(Instance::Literal);
+                }
+                return None;
+            },
             #[expect(
                 clippy::match_same_arms,
                 reason = "TODO: const evaluation not implemented, see https://github.com/wgsl-analyzer/wgsl-analyzer/issues/670"
             )]
             Expression::Field { .. }
             | Expression::Index { .. }
-            | Expression::Call { .. }
-            | Expression::IdentExpression(_) => {
+            | Expression::Call { .. } => {
                 return None;
             },
             #[expect(
@@ -52,7 +140,7 @@ impl TypeLoweringContext<'_> {
                 reason = "TODO: make invalid state unrepresentable; see: https://github.com/wgsl-analyzer/wgsl-analyzer/issues/675"
             )]
             Expression::Literal(literal) => {
-                use hir_def::expression::{BuiltinInt, Literal};
+                use hir_def::expression::{BuiltinFloat, BuiltinInt, Literal};
                 match literal {
                     Literal::Int(value, BuiltinInt::I32) => {
                         Instance::Literal(LiteralInstance::I32(*value as i32))
@@ -63,10 +151,20 @@ impl TypeLoweringContext<'_> {
                     Literal::Int(value, BuiltinInt::Abstract) => {
                         Instance::Literal(LiteralInstance::AbstractInt(*value as i64))
                     },
-                    Literal::Float(_, _) => {
-                        // TODO: const evaluation not implemented
-                        // See: https://github.com/wgsl-analyzer/wgsl-analyzer/issues/670
-                        return None;
+                    Literal::Float(bits, BuiltinFloat::F32) => {
+                        Instance::Literal(LiteralInstance::F32(f64::from_bits(*bits) as f32))
+                    },
+                    Literal::Float(bits, BuiltinFloat::Abstract) => {
+                        Instance::Literal(LiteralInstance::AbstractFloat(f64::from_bits(*bits)))
+                    },
+                    Literal::Float(bits, BuiltinFloat::F16) => {
+                        let abstract_float =
+                            Instance::Literal(LiteralInstance::AbstractFloat(f64::from_bits(*bits)));
+                        return wgsl_types::builtin::ctor::f16(
+                            &abstract_float,
+                            wgsl_types::ShaderStage::Const,
+                        )
+                        .ok();
                     },
                     Literal::Bool(value) => Instance::Literal(LiteralInstance::Bool(*value)),
                 }
@@ -76,22 +174,45 @@ impl TypeLoweringContext<'_> {
         Some(instance)
     }
 
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        clippy::unused_self,
-        clippy::missing_const_for_fn,
-        reason = "TODO, see below"
-    )]
     fn eval_binary_op(
         &mut self,
-        _left: ExpressionId,
-        _right: ExpressionId,
-        _operation: BinaryOperation,
+        left: ExpressionId,
+        right: ExpressionId,
+        operation: BinaryOperation,
     ) -> Option<Instance> {
-        // TODO: const evaluation not implemented
-        // See: https://github.com/wgsl-analyzer/wgsl-analyzer/issues/670
-        // Implement according to `impl Eval for BinaryExpression` in wesl-rs
-        None
+        use wgsl_types::syntax::BinaryOperator;
+
+        let operator = match operation {
+            BinaryOperation::Arithmetic(op) => match op {
+                ArithmeticOperation::Addition => BinaryOperator::Addition,
+                ArithmeticOperation::Subtraction => BinaryOperator::Subtraction,
+                ArithmeticOperation::Multiplication => BinaryOperator::Multiplication,
+                ArithmeticOperation::Division => BinaryOperator::Division,
+                ArithmeticOperation::Remainder => BinaryOperator::Remainder,
+                ArithmeticOperation::ShiftLeft => BinaryOperator::ShiftLeft,
+                ArithmeticOperation::ShiftRight => BinaryOperator::ShiftRight,
+                ArithmeticOperation::BitwiseOr => BinaryOperator::BitwiseOr,
+                ArithmeticOperation::BitwiseAnd => BinaryOperator::BitwiseAnd,
+                ArithmeticOperation::BitwiseXor => BinaryOperator::BitwiseXor,
+            },
+            BinaryOperation::Comparison(op) => match op {
+                ComparisonOperation::Equality => BinaryOperator::Equality,
+                ComparisonOperation::Inequality => BinaryOperator::Inequality,
+                ComparisonOperation::LessThan => BinaryOperator::LessThan,
+                ComparisonOperation::LessThanEqual => BinaryOperator::LessThanEqual,
+                ComparisonOperation::GreaterThan => BinaryOperator::GreaterThan,
+                ComparisonOperation::GreaterThanEqual => BinaryOperator::GreaterThanEqual,
+            },
+            BinaryOperation::Logical(op) => match op {
+                LogicOperation::ShortCircuitAnd => BinaryOperator::ShortCircuitAnd,
+                LogicOperation::ShortCircuitOr => BinaryOperator::ShortCircuitOr,
+            },
+        };
+
+        let lhs = self.eval_expression(left)?.loaded().ok()?;
+        let rhs = self.eval_expression(right)?.loaded().ok()?;
+        wgsl_types::builtin::call_binary_op(operator, &lhs, &rhs, wgsl_types::ShaderStage::Const)
+            .ok()
     }
 
     fn eval_unary_op(
@@ -150,8 +271,10 @@ impl TypeLoweringContext<'_> {
                         });
                         TemplateParameter::Type(self.database.intern_type(TypeKind::Error))
                     },
-                    Lowered::GlobalConstant(_)
-                    | Lowered::GlobalVariable(_)
+                    Lowered::GlobalConstant(id) => {
+                        TemplateParameter::Instance(self.database.eval(id).0.map(Instance::Literal))
+                    },
+                    Lowered::GlobalVariable(_)
                     | Lowered::Override(_)
                     | Lowered::Local(_) => {
                         TemplateParameter::Instance(self.eval_expression(template_argument))
